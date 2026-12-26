@@ -1,0 +1,224 @@
+import SwiftUI
+import CoreBluetooth
+
+// BLE proxy for the T-Embed (BRUCE-BLE, service fff0, notify fff1, write fff2).
+// Polls the queue at https://ble.judasset.com.br/next, executes jobs on the
+// T-Embed over BLE and posts results back. No Mac needed to build: GitHub
+// Actions (macos-latest) produces an unsigned .ipa; SideStore signs it on-device.
+
+@main
+struct BLEProxyApp: App {
+    var body: some Scene {
+        WindowGroup { ContentView() }
+    }
+}
+
+final class QueueClient {
+    let base = "https://ble.judasset.com.br"
+    var token: String
+
+    init(token: String) { self.token = token }
+
+    func request(_ method: String, _ path: String, body: [String: Any]? = nil) async -> Data? {
+        var req = URLRequest(url: URL(string: base + path)!)
+        req.httpMethod = method
+        req.setValue(token, forHTTPHeaderField: "X-Proxy-Token")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        do { return try await URLSession.shared.data(for: req).0 } catch { return nil }
+    }
+
+    func nextJob() async -> [String: Any]? {
+        guard let data = await request("GET", "/next"),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = obj["id"] as? Int, let cmd = obj["cmd"] as? String else { return nil }
+        return ["id": id, "cmd": cmd]
+    }
+
+    func postResult(id: Int, output: String, ok: Bool) async {
+        _ = await request("POST", "/result", body: ["id": id, "output": output, "ok": ok])
+    }
+}
+
+final class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    let serviceUUID = CBUUID(string: "FFF0")
+    let txUUID = CBUUID(string: "FFF1") // notify
+    let rxUUID = CBUUID(string: "FFF2") // write
+
+    private var central: CBCentralManager!
+    private(set) var peripheral: CBPeripheral?
+    private var txChar: CBCharacteristic?
+    private var rxChar: CBCharacteristic?
+    var onNotify: ((Data) -> Void)?
+    var onStatus: ((String) -> Void)?
+
+    var isReady: Bool { txChar != nil && rxChar != nil }
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    func start() {
+        if central.state == .poweredOn { scan() }
+    }
+
+    private func scan() {
+        onStatus?("Procurando BRUCE-BLE...")
+        central.scanForPeripherals(withServices: [serviceUUID])
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn { scan() } else { onStatus?("Bluetooth: \(central.state.rawValue)") }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        if peripheral.name == "BRUCE-BLE" || (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.contains(serviceUUID) == true {
+            central.stopScan()
+            peripheral.delegate = self
+            self.peripheral = peripheral
+            central.connect(peripheral)
+            onStatus?("Conectando em \(peripheral.name ?? "BRUCE-BLE")...")
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        onStatus?("Conectado. Descobrindo serviços...")
+        peripheral.discoverServices([serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        onStatus?("Falha ao conectar: \(error?.localizedDescription ?? "?")")
+        scan()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        txChar = nil; rxChar = nil
+        onStatus?("Desconectado. Reconectando...")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.scan() }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard let svc = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
+            onStatus?("Serviço fff0 não encontrado"); return
+        }
+        peripheral.discoverCharacteristics([txUUID, rxUUID], for: svc)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        for ch in service.characteristics ?? [] {
+            if ch.uuid == txUUID { txChar = ch; peripheral.setNotifyValue(true, for: ch) }
+            if ch.uuid == rxUUID { rxChar = ch }
+        }
+        if isReady { onStatus?("Pronto: BRUCE-BLE conectado (fff0)") }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic.uuid == txUUID, let data = characteristic.value {
+            onNotify?(data)
+        }
+    }
+
+    func write(_ text: String) {
+        guard let rxChar else { return }
+        peripheral?.writeValue(Data(text.utf8), for: rxChar, type: .withoutResponse)
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var ble = BLEManager()
+    @AppStorage("proxyToken") private var token = ""
+    @State private var status = "Aguardando Bluetooth..."
+    @State private var log = ""
+    @State private var engine: Engine?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Proxy BLE — T-Embed") {
+                    Text(status)
+                    TextField("X-Proxy-Token", text: $token).textFieldStyle(.roundedBorder)
+                    Button("Conectar / reconectar") { ble.start() }
+                }
+                Section("Últimas execuções") {
+                    Text(log.isEmpty ? "Nenhuma ainda." : log).font(.footnote)
+                }
+            }
+            .navigationTitle("BLE Proxy")
+            .onAppear {
+                ble.onStatus = { status = $0 }
+                ble.start()
+            }
+            .onChange(of: token) { _, newToken in
+                if !newToken.isEmpty {
+                    engine = Engine(ble: ble, token: newToken) { line in
+                        DispatchQueue.main.async { log = (line + "\n" + log).prefix(2000).description }
+                    }
+                    engine?.start()
+                }
+            }
+        }
+    }
+}
+
+final class Engine {
+    let ble: BLEManager
+    let queue: QueueClient
+    let log: (String) -> Void
+    private var timer: Timer?
+    private var busy = false
+    private var buffer = Data()
+
+    init(ble: BLEManager, token: String, log: @escaping (String) -> Void) {
+        self.ble = ble
+        self.queue = QueueClient(token: token)
+        self.log = log
+        ble.onNotify = { [weak self] data in self?.buffer.append(data) }
+    }
+
+    func start() {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            Task { await self?.poll() }
+        }
+    }
+
+    func poll() async {
+        guard !busy, ble.isReady else { return }
+        guard let job = await queue.nextJob(), let id = job["id"] as? Int, let cmd = job["cmd"] as? String else { return }
+        busy = true
+        buffer = Data()
+        log("Job \(id): \(cmd)")
+        ble.write(cmd)
+        let wait = Self.waitSeconds(for: cmd)
+        let deadline = Date().addingTimeInterval(wait)
+        var lastChunk = Date()
+        var lastSize = 0
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if buffer.count != lastSize {
+                lastSize = buffer.count
+                lastChunk = Date()
+            } else if !buffer.isEmpty, buffer.last == 0x0A, Date().timeIntervalSince(lastChunk) > 3 {
+                break
+            }
+        }
+        let out = String(data: buffer, encoding: .utf8) ?? ""
+        log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
+        await queue.postResult(id: id, output: out, ok: !out.hasPrefix("ERR"))
+        busy = false
+    }
+
+    static func waitSeconds(for cmd: String) -> TimeInterval {
+        let parts = cmd.split(separator: " ")
+        switch parts.first {
+        case "record": return TimeInterval(Int(parts.dropFirst(2).first ?? "10") ?? 10) + 8
+        case "scan": return 75
+        case "tx": return 25
+        default: return 10
+        }
+    }
+}

@@ -21,7 +21,7 @@ jobs:
             build
       - name: Package .ipa
         run: |
-          APP=$(find ~/Library/Developer/Xcode/DerivedData -maxdepth 4 -name "BLEProxy.app" -type d | head -1)
+          APP=$(find build ~/Library/Developer/Xcode/DerivedData -name "BLEProxy.app" -type d 2>/dev/null | head -1)
           echo "APP=$APP"; test -n "$APP"
           mkdir -p Payload
           cp -r "$APP" Payload/

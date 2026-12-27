@@ -42,7 +42,7 @@ final class QueueClient {
     }
 }
 
-final class BLEManager: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let serviceUUID = CBUUID(string: "FFF0")
     let txUUID = CBUUID(string: "FFF1") // notify
     let rxUUID = CBUUID(string: "FFF2") // write

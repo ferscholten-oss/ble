@@ -151,16 +151,18 @@ struct ContentView: View {
             .onAppear {
                 ble.onStatus = { status = $0 }
                 ble.start()
+                startEngine()
             }
-            .onChange(of: token) { _, newToken in
-                if !newToken.isEmpty {
-                    engine = Engine(ble: ble, token: newToken) { line in
-                        DispatchQueue.main.async { log = (line + "\n" + log).prefix(2000).description }
-                    }
-                    engine?.start()
-                }
-            }
+            .onChange(of: token) { _, _ in startEngine() }
         }
+    }
+
+    private func startEngine() {
+        guard !token.isEmpty else { return }
+        engine = Engine(ble: ble, token: token) { line in
+            DispatchQueue.main.async { log = (line + "\n" + log).prefix(2000).description }
+        }
+        engine?.start()
     }
 }
 
@@ -182,11 +184,13 @@ final class Engine {
     func start() {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            Task { await self?.poll() }
+            Task { @MainActor in await self?.poll() }
         }
     }
 
-    func poll() async {
+    // CoreBluetooth calls must run on the manager's queue (.main); writes from a
+    // background Task are silently dropped.
+    @MainActor func poll() async {
         guard !busy, ble.isReady else { return }
         guard let job = await queue.nextJob(), let id = job["id"] as? Int, let cmd = job["cmd"] as? String else { return }
         busy = true
@@ -208,7 +212,7 @@ final class Engine {
         }
         let out = String(data: buffer, encoding: .utf8) ?? ""
         log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-        await queue.postResult(id: id, output: out, ok: !out.hasPrefix("ERR"))
+        await queue.postResult(id: id, output: out, ok: !out.isEmpty && !out.hasPrefix("ERR"))
         busy = false
     }
 

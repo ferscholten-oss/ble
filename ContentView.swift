@@ -288,10 +288,19 @@ final class Engine {
             if buffer.count != lastSize {
                 lastSize = buffer.count
                 lastChunk = Date()
-            } else if !buffer.isEmpty, buffer.last == 0x0A, Date().timeIntervalSince(lastChunk) > 3 {
+            } else if !buffer.isEmpty, buffer.last == 0x0A, Date().timeIntervalSince(lastChunk) > 3,
+                      Self.isFinalLine(String(data: buffer, encoding: .utf8) ?? "") {
                 break
             }
         }
+    }
+
+    // Idle break only on a summary line: heartbeats keep the buffer
+    // non-empty, and a dropped BLE link must not end the wait early.
+    private static func isFinalLine(_ s: String) -> Bool {
+        guard let last = s.split(separator: "\n").last else { return false }
+        return last.hasPrefix("OK ") || last.hasPrefix("ERR ") ||
+               last == "pong" || last == "END" || last.hasPrefix("BRUCE-BLE")
     }
 
     // Second write only for queries: safe to duplicate, unlike tx/record/scan.
@@ -344,7 +353,7 @@ final class Engine {
         case "wifi":
             switch parts.dropFirst().first ?? "" {
             case "connect": return 25 // 15s firmware poll + margin
-            default: return 30 // scan (20s firmware cap) / status / disconnect
+            default: return 45 // scan (20s firmware cap) / status / disconnect / beacon grace
             }
         default: return 10
         }

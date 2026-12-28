@@ -228,12 +228,25 @@ final class Engine {
     // CoreBluetooth calls must run on the manager's queue (.main); writes from a
     // background Task are silently dropped.
     @MainActor func poll() async {
-        guard !busy, ble.isReady, ble.peripheral?.state == .connected else { return }
+        guard !busy else { return }
+        guard ble.isReady, ble.peripheral?.state == .connected else {
+            // Link dropped while suspended: the heartbeat that woke us was
+            // queued before the drop. Rescan; the delegate chain reconnects
+            // in background (bluetooth-central). Next heartbeat polls again.
+            ble.start()
+            return
+        }
         guard let job = await queue.nextJob(), let id = job["id"] as? Int, let cmd = job["cmd"] as? String else { return }
         busy = true
         buffer = Data()
         log("Job \(id): \(cmd)")
-        await writeConfirmed(cmd)
+        let ok = await writeConfirmed(cmd)
+        log("Job \(id) write ok=\(ok) ready=\(ble.isReady) state=\(ble.peripheral?.state.rawValue)")
+        guard ok else {
+            await queue.postResult(id: id, output: "", ok: false)
+            busy = false
+            return
+        }
         let wait = Self.waitSeconds(for: cmd)
         let deadline = Date().addingTimeInterval(wait)
         var lastChunk = Date()
@@ -257,8 +270,9 @@ final class Engine {
 
     // Write and await the didWriteValueFor callback; retry once on failure
     // or 3s timeout (first write after a background wake is often dropped).
-    private func writeConfirmed(_ text: String) async {
+    private func writeConfirmed(_ text: String) async -> Bool {
         for _ in 0..<2 {
+            guard ble.isReady, ble.peripheral?.state == .connected else { return false }
             let ok = await withCheckedContinuation { cont in
                 var resumed = false
                 let resume: (Bool) -> Void = { v in
@@ -268,8 +282,9 @@ final class Engine {
                 ble.write(text)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { resume(false) }
             }
-            if ok { return }
+            if ok { return true }
         }
+        return false
     }
 
     static func stripHeartbeats(_ s: String) -> String {

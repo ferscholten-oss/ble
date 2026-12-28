@@ -214,6 +214,7 @@ final class Engine {
                 Task { @MainActor in await self.poll() }
                 return
             }
+            self.log("notify: \(String(data: data, encoding: .utf8) ?? "?")")
             self.buffer.append(data)
         }
     }
@@ -247,8 +248,22 @@ final class Engine {
             busy = false
             return
         }
-        let wait = Self.waitSeconds(for: cmd)
-        let deadline = Date().addingTimeInterval(wait)
+        await waitForOutput(Self.waitSeconds(for: cmd))
+        if buffer.isEmpty, Self.isQuery(cmd), await writeConfirmed(cmd) {
+            // The notify may have been lost with the link; one more write.
+            log("Job \(id) retry write")
+            await waitForOutput(10)
+        }
+        // Defense in depth: drop any heartbeat lines that arrived merged
+        // with job output (the handler already filters exact heartbeat chunks).
+        let out = Self.stripHeartbeats(String(data: buffer, encoding: .utf8) ?? "")
+        log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
+        await queue.postResult(id: id, output: out, ok: !out.isEmpty && !out.hasPrefix("ERR"))
+        busy = false
+    }
+
+    private func waitForOutput(_ seconds: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(seconds)
         var lastChunk = Date()
         var lastSize = 0
         while Date() < deadline {
@@ -260,12 +275,17 @@ final class Engine {
                 break
             }
         }
-        // Defense in depth: drop any heartbeat lines that arrived merged
-        // with job output (the handler already filters exact heartbeat chunks).
-        let out = Self.stripHeartbeats(String(data: buffer, encoding: .utf8) ?? "")
-        log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-        await queue.postResult(id: id, output: out, ok: !out.isEmpty && !out.hasPrefix("ERR"))
-        busy = false
+    }
+
+    // Second write only for queries: safe to duplicate, unlike tx/record/scan.
+    private static func isQuery(_ cmd: String) -> Bool {
+        let parts = cmd.split(separator: " ")
+        switch parts.first {
+        case "ping", "status", "ls", "cat", "help": return true
+        case "wifi":
+            return parts.dropFirst().first == "status" || parts.dropFirst().first == "disconnect"
+        default: return false
+        }
     }
 
     // Write and await the didWriteValueFor callback; retry once on failure

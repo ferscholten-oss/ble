@@ -55,7 +55,7 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
     var onStatus: ((String) -> Void)?
     var onWriteResult: ((Bool) -> Void)?
 
-    var isReady: Bool { txChar != nil && rxChar != nil }
+    var isReady: Bool { txChar?.isNotifying == true && rxChar != nil }
 
     override init() {
         super.init()
@@ -128,6 +128,18 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             if ch.uuid == rxUUID { rxChar = ch }
         }
         if isReady { onStatus?("Pronto: BRUCE-BLE conectado (fff0)") }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic.uuid == txUUID else { return }
+        if characteristic.isNotifying {
+            if isReady { onStatus?("Pronto: BRUCE-BLE conectado (fff0)") }
+        } else {
+            onStatus?("Notify desligado (erro: \(error?.localizedDescription ?? "ok")) — reinscrevendo")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {

@@ -68,7 +68,7 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
             for p in peripherals {
                 p.delegate = self
                 peripheral = p
-                if p.state == .connected { discoverServices([serviceUUID]) }
+                if p.state == .connected { p.discoverServices([serviceUUID]) }
             }
         }
         onStatus?("Estado BLE restaurado em segundo plano")

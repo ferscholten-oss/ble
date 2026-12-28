@@ -196,8 +196,12 @@ struct ContentView: View {
 
     private func startEngine() {
         guard !token.isEmpty else { return }
-        engine = Engine(ble: ble, token: token) { line in
-            DispatchQueue.main.async { log = (line + "\n" + log).prefix(2000).description }
+        // Create once: a second Engine would overwrite ble.onNotify, so
+        // notifies land in a buffer nobody waits on and jobs expire empty.
+        if engine == nil {
+            engine = Engine(ble: ble, token: token) { line in
+                DispatchQueue.main.async { log = (line + "\n" + log).prefix(2000).description }
+            }
         }
         engine?.start()
     }
@@ -261,6 +265,7 @@ final class Engine {
             return
         }
         await waitForOutput(Self.waitSeconds(for: cmd))
+        log("Job \(id) buffer=\(buffer.count)B \(String(data: buffer, encoding: .utf8) ?? "?")")
         if buffer.isEmpty, Self.isQuery(cmd), await writeConfirmed(cmd) {
             // The notify may have been lost with the link; one more write.
             log("Job \(id) retry write")

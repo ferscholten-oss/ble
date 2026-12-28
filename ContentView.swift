@@ -58,7 +58,20 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
+        // Restore the BLE link when iOS relaunches the app in the background.
+        central = CBCentralManager(delegate: self, queue: .main,
+                                   options: [CBCentralManagerOptionRestoreIdentifierKey: "com.bleproxy.central"])
+    }
+
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
+            for p in peripherals {
+                p.delegate = self
+                peripheral = p
+                if p.state == .connected { discoverServices([serviceUUID]) }
+            }
+        }
+        onStatus?("Estado BLE restaurado em segundo plano")
     }
 
     func start() {
@@ -130,6 +143,7 @@ final class BLEManager: NSObject, ObservableObject, CBCentralManagerDelegate, CB
 
 struct ContentView: View {
     @StateObject private var ble = BLEManager()
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("proxyToken") private var token = ""
     @State private var status = "Aguardando Bluetooth..."
     @State private var log = ""
@@ -153,6 +167,9 @@ struct ContentView: View {
                 ble.start()
                 startEngine()
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { startEngine() }
+            }
             .onChange(of: token) { _, _ in startEngine() }
         }
     }
@@ -174,11 +191,23 @@ final class Engine {
     private var busy = false
     private var buffer = Data()
 
+    // Firmware heartbeat: the T-Embed notifies this every 20s while a central
+    // is connected. In the background the 3s Timer is suspended, so each
+    // heartbeat wakes the app and triggers one queue poll during the window.
+    static let heartbeat = Data("BRUCE-BLE alive\n".utf8)
+
     init(ble: BLEManager, token: String, log: @escaping (String) -> Void) {
         self.ble = ble
         self.queue = QueueClient(token: token)
         self.log = log
-        ble.onNotify = { [weak self] data in self?.buffer.append(data) }
+        ble.onNotify = { [weak self] data in
+            guard let self else { return }
+            if data == Self.heartbeat {
+                Task { @MainActor in await self.poll() }
+                return
+            }
+            self.buffer.append(data)
+        }
     }
 
     func start() {
@@ -210,10 +239,18 @@ final class Engine {
                 break
             }
         }
-        let out = String(data: buffer, encoding: .utf8) ?? ""
+        // Defense in depth: drop any heartbeat lines that arrived merged
+        // with job output (the handler already filters exact heartbeat chunks).
+        let out = Self.stripHeartbeats(String(data: buffer, encoding: .utf8) ?? "")
         log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
         await queue.postResult(id: id, output: out, ok: !out.isEmpty && !out.hasPrefix("ERR"))
         busy = false
+    }
+
+    static func stripHeartbeats(_ s: String) -> String {
+        s.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { $0 != "BRUCE-BLE alive" }
+            .joined(separator: "\n")
     }
 
     static func waitSeconds(for cmd: String) -> TimeInterval {

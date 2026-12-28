@@ -221,6 +221,11 @@ final class Engine {
         switch parts.first {
         case "record": return TimeInterval(Int(parts.dropFirst(2).first ?? "10") ?? 10) + 8
         case "scan": return 75
+        case "nrf24":
+            switch parts.dropFirst().first ?? "" {
+            case "spectrum", "rx": return TimeInterval(Int(parts.dropFirst(3).first ?? "5") ?? 5) + 8
+            default: return 15 // tx
+            }
         case "tx": return 25
         default: return 10
         }

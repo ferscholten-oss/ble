@@ -227,6 +227,11 @@ final class Engine {
             default: return 15 // tx
             }
         case "tx": return 25
+        case "wifi":
+            switch parts.dropFirst().first ?? "" {
+            case "connect": return 25 // 15s firmware poll + margin
+            default: return 30 // scan (20s firmware cap) / status / disconnect
+            }
         default: return 10
         }
     }

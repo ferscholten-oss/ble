@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreBluetooth
+import UIKit
 
 // BLE proxy for the T-Embed (BRUCE-BLE, service fff0, notify fff1, write fff2).
 // Polls the queue at https://ble.judasset.com.br/next, executes jobs on the
@@ -37,8 +38,15 @@ final class QueueClient {
         return ["id": id, "cmd": cmd]
     }
 
-    func postResult(id: Int, output: String, ok: Bool) async {
-        _ = await request("POST", "/result", body: ["id": id, "output": output, "ok": ok])
+    @discardableResult
+    func postResult(id: Int, output: String, ok: Bool) async -> Bool {
+        for _ in 0..<3 {
+            if await request("POST", "/result", body: ["id": id, "output": output, "ok": ok]) != nil {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+        return false
     }
 }
 
@@ -214,6 +222,50 @@ final class Engine {
     private var timer: Timer?
     private var busy = false
     private var buffer = Data()
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
+
+    // Keep the process alive while a job is in flight: without this iOS
+    // suspends the app mid-wait (timer + Task.sleep stop) and the result is
+    // posted empty. The assertion buys ~30s of background execution, enough
+    // for every query and for wifi pmkid/handshake windows.
+    private func beginBG() {
+        guard bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "ble-job") { [weak self] in
+            self?.endBG()
+        }
+    }
+
+    private func endBG() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
+    }
+
+    // Results that could not be posted (app suspended / link lost) are kept in
+    // UserDefaults and retried on the next poll, so a finished job never turns
+    // into an empty `error`.
+    private func stashPending(id: Int, output: String, ok: Bool) {
+        var arr = UserDefaults.standard.array(forKey: "pendingPosts") as? [[String: Any]] ?? []
+        arr.append(["id": id, "output": output, "ok": ok])
+        UserDefaults.standard.set(arr, forKey: "pendingPosts")
+    }
+
+    private func flushPendingPosts() async {
+        guard let arr = UserDefaults.standard.array(forKey: "pendingPosts") as? [[String: Any]],
+              !arr.isEmpty else { return }
+        var left: [[String: Any]] = []
+        for item in arr {
+            let id = item["id"] as? Int ?? -1
+            let out = item["output"] as? String ?? ""
+            let ok = item["ok"] as? Bool ?? false
+            if id > 0, await queue.postResult(id: id, output: out, ok: ok) {
+                log("Job \(id) pending result flushed")
+            } else {
+                left.append(item)
+            }
+        }
+        UserDefaults.standard.set(left, forKey: "pendingPosts")
+    }
 
     // Firmware heartbeat: the T-Embed notifies this every 20s while a central
     // is connected. In the background the 3s Timer is suspended, so each
@@ -253,8 +305,10 @@ final class Engine {
             ble.start()
             return
         }
+        await flushPendingPosts()
         guard let job = await queue.nextJob(), let id = job["id"] as? Int, let cmd = job["cmd"] as? String else { return }
         busy = true
+        beginBG()
         buffer = Data()
         log("Job \(id): \(cmd)")
         let ok = await writeConfirmed(cmd)
@@ -262,6 +316,7 @@ final class Engine {
         guard ok else {
             await queue.postResult(id: id, output: "", ok: false)
             busy = false
+            endBG()
             return
         }
         await waitForOutput(Self.waitSeconds(for: cmd))
@@ -275,8 +330,13 @@ final class Engine {
         // with job output (the handler already filters exact heartbeat chunks).
         let out = Self.stripHeartbeats(String(data: buffer, encoding: .utf8) ?? "")
         log("Job \(id) -> \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))")
-        await queue.postResult(id: id, output: out, ok: !out.isEmpty && !out.hasPrefix("ERR"))
+        let okJob = !out.isEmpty && !out.hasPrefix("ERR")
+        if !(await queue.postResult(id: id, output: out, ok: okJob)) {
+            stashPending(id: id, output: out, ok: okJob)
+            log("Job \(id) result stashed (post failed)")
+        }
         busy = false
+        endBG()
     }
 
     private func waitForOutput(_ seconds: TimeInterval) async {
@@ -288,7 +348,7 @@ final class Engine {
             if buffer.count != lastSize {
                 lastSize = buffer.count
                 lastChunk = Date()
-            } else if !buffer.isEmpty, buffer.last == 0x0A, Date().timeIntervalSince(lastChunk) > 3,
+            } else if !buffer.isEmpty, buffer.last == 0x0A, Date().timeIntervalSince(lastChunk) > 1.2,
                       Self.isFinalLine(String(data: buffer, encoding: .utf8) ?? "") {
                 break
             }
